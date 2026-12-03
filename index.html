@@ -203,7 +203,7 @@
 <main id="main" hidden>
   <section id="solar">
     <h2>Solar System <small></small></h2>
-    <p class="intro">The Sun, the eight planets, Pluto and thirty moons. Pictures are globes rendered from spacecraft maps of each surface, each turning at its true rate with time running at 5 minutes per second.</p>
+    <p class="intro">The Sun, the eight planets, Pluto and thirty moons. Pictures are globes rendered from spacecraft maps of each surface, each turning at its true rate with time running at 7.5 minutes per second.</p>
     <div class="grid"></div>
     <div class="empty">No match in the solar system.</div>
   </section>
@@ -340,10 +340,10 @@ function open(e) {
 }
 
 // ---- turning globe: a world drawn live from its surface map, turning on its axis ----
-// Time runs 300 times faster than real (5 minutes every second), so each world
+// Time runs 450 times faster than real (7.5 minutes every second), so each world
 // turns at its true rate relative to the others.
 
-const TIME_RATE = 300;
+const TIME_RATE = 450;
 
 const GLOBE_FRAG = `
 precision highp float;
@@ -734,7 +734,7 @@ async function showGlobe(e, box, still) {
   if (!gl) return;
   const card = { g, box, still, canvas: box.querySelector('canvas'), maps: null, angle: null, fresh: true };
   globeView.card = card;
-  box.querySelector('.tag').textContent = g.turnHours ? `Turning at 5 minutes per second · one turn every ${turnTime(g.turnHours)}` : '';
+  box.querySelector('.tag').textContent = g.turnHours ? `Turning at 7.5 minutes per second · one turn every ${turnTime(g.turnHours)}` : '';
   if (!globeView.raf) globeView.raf = requestAnimationFrame(globeTick);
   const use = (maps) => {
     if (globeView.card !== card) return; // another card was opened meanwhile
