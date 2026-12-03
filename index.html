@@ -89,6 +89,10 @@
   dialog::backdrop { background: rgba(0, 0, 0, 0.82); }
   .detail { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); }
   .detail .big { background: #000; display: flex; align-items: center; justify-content: center; min-height: 300px; }
+  .detail .starView { position: relative; width: 100%; aspect-ratio: 4 / 3; max-height: calc(100vh - 40px); }
+  .detail .starView canvas { width: 100%; height: 100%; display: block; }
+  .detail .starView .tag { position: absolute; transform: translateX(-50%); font-size: 12px; color: #c9d4ea; white-space: nowrap; text-shadow: 0 0 6px #000, 0 0 2px #000; pointer-events: none; }
+  .detail .starView .sunTag { left: auto !important; right: 10px; transform: none; }
   .detail .big img { width: 100%; height: auto; max-height: calc(100vh - 40px); object-fit: contain; display: block; }
   .detail .info { padding: 18px 20px 20px; overflow: auto; max-height: calc(100vh - 26px); }
   .detail h2 { margin: 0; font-size: 22px; }
@@ -229,7 +233,7 @@
 <dialog id="detail" aria-label="Details">
   <button class="close" type="button" aria-label="Close">×</button>
   <div class="detail">
-    <div class="big"><img alt="" /></div>
+    <div class="big"><img alt="" /><div class="starView" hidden><canvas></canvas><span class="tag sunTag" hidden></span><span class="tag starTag" hidden></span></div></div>
     <div class="info"></div>
   </div>
 </dialog>
@@ -287,8 +291,12 @@ function open(e) {
   window.countEvent('opened a card', e.name);
   const dlg = $('#detail');
   const img = $('.big img', dlg);
+  const view = $('.starView', dlg);
   img.src = e.image;
   img.alt = e.name;
+  stopStarPicture();
+  view.hidden = !e.star;
+  img.hidden = !!e.star;
   const rows = e.facts.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`).join('');
   let credit = '';
   if (e.credit) credit = `<div class="credit">${KIND_LABEL[e.imageKind]}: ${creditHtml(e.credit)}</div>`;
@@ -302,9 +310,239 @@ function open(e) {
   history.replaceState(null, '', `#${e.section}/${e.id}`);
   if (!dlg.open) dlg.showModal();
   $('.info', dlg).scrollTop = 0;
+  // A star is drawn live; if the browser cannot, its plain coloured disc stays.
+  if (e.star && !showStarPicture(e.star, view)) { view.hidden = true; img.hidden = false; }
 }
 
-// A star has no photograph: its card shows a glowing disc in the star's own colour.
+// ---- star picture: a drawn, living star with the Sun beside it at the same scale ----
+
+const STAR_FRAG = `
+precision highp float;
+uniform vec2 uRes;
+uniform float uTime;
+uniform vec4 uA;        // star: centre x, y, radius (in picture heights), seed
+uniform vec4 uB;        // Sun: the same; radius 0 = not drawn
+uniform vec3 uPalA[7];  // cool, mid, hot, spark, limb, glow, flame
+uniform vec3 uPalB[7];
+float hash3(vec3 p) {
+  p = fract(p * 0.3183099 + 0.1);
+  p *= 17.0;
+  return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+}
+float vnoise(vec3 x) {
+  vec3 i = floor(x);
+  vec3 f = fract(x);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(
+    mix(mix(hash3(i), hash3(i + vec3(1, 0, 0)), f.x),
+        mix(hash3(i + vec3(0, 1, 0)), hash3(i + vec3(1, 1, 0)), f.x), f.y),
+    mix(mix(hash3(i + vec3(0, 0, 1)), hash3(i + vec3(1, 0, 1)), f.x),
+        mix(hash3(i + vec3(0, 1, 1)), hash3(i + vec3(1, 1, 1)), f.x), f.y),
+    f.z);
+}
+float fbm3(vec3 p) {
+  float a = 0.5, s = 0.0;
+  for (int i = 0; i < 3; i++) { s += a * vnoise(p); p = p * 2.03 + vec3(1.7, 9.2, 3.1); a *= 0.5; }
+  return s / 0.875;
+}
+float fbm5(vec3 p) {
+  float a = 0.5, s = 0.0;
+  for (int i = 0; i < 5; i++) { s += a * vnoise(p); p = p * 2.03 + vec3(1.7, 9.2, 3.1); a *= 0.5; }
+  return s / 0.96875;
+}
+vec3 surface(vec3 n, float t, vec3 pal[7]) {
+  float a = t * 0.012; // the star turns slowly
+  vec3 p = vec3(n.x * cos(a) + n.z * sin(a), n.y, n.z * cos(a) - n.x * sin(a));
+  vec3 q = p * 2.6;
+  vec3 warp = vec3(
+    fbm3(q + vec3(0.0, 0.0, t * 0.045)),
+    fbm3(q + vec3(5.2, 1.3, -t * 0.038)),
+    fbm3(q + vec3(-3.1, 7.7, t * 0.03))) - 0.5;
+  float cells = fbm5(p * 4.5 + warp * 2.2 + vec3(t * 0.018));
+  float gran = fbm5(p * 19.0 + warp * 3.5 + vec3(0.0, t * 0.11, t * 0.2));
+  float lanes = smoothstep(0.0, 0.13, abs(fbm5(p * 46.0 + warp * 5.0 + vec3(t * 0.3, 0.0, t * 0.17)) - 0.5));
+  float heat = smoothstep(0.28, 0.74, 0.55 * cells + 0.45 * gran) * (0.62 + 0.38 * lanes);
+  float hotspot = smoothstep(0.55, 0.85, fbm3(p * 1.7 + warp * 0.8 - vec3(t * 0.01)));
+  vec3 col = mix(pal[0], pal[1], smoothstep(0.0, 0.5, heat));
+  col = mix(col, pal[2], smoothstep(0.4, 1.0, heat));
+  col += pal[2] * hotspot * 0.5;
+  float specks = smoothstep(0.74, 0.86, fbm5(p * 9.0 + warp * 1.5 + vec3(t * 0.05, -t * 0.03, 0.0)));
+  col += pal[3] * specks * smoothstep(0.35, 0.9, heat);
+  return mix(pal[4] * (0.7 + 0.6 * gran), col, smoothstep(0.0, 0.5, n.z));
+}
+vec3 corona(vec2 q, float r, float t, vec3 pal[7]) {
+  float h = max(r - 1.0, 0.0);
+  vec2 d = q / max(r, 1e-4);
+  float halo = exp(-h * 1.5) * 0.15 + exp(-h * 5.0) * 0.24 + exp(-h * 16.0) * 0.45;
+  halo *= 0.85 + 0.3 * fbm3(vec3(d * 2.8, t * 0.03 + h * 0.5));
+  vec3 morph = vec3(sin(t * 0.07), cos(t * 0.05), 0.0) * 0.7;
+  float swell = fbm5(vec3(d * 7.0, t * 0.04) + morph);
+  float spikes = fbm5(vec3(d * 46.0, t * 0.16));
+  float top = 0.005 + 0.03 * swell * swell + 0.014 * spikes;
+  float fringe = 1.0 - smoothstep(0.0, top, h);
+  float flames = fringe * fringe * (0.55 + 0.9 * fbm5(vec3(d * 60.0, h * 90.0 + t * 0.25)));
+  float site = fbm3(vec3(d * 2.3 + 11.0, t * 0.03));
+  float reach = 0.08 * smoothstep(0.66, 0.82, site) * (0.6 + 0.8 * fbm3(vec3(d * 20.0, t * 0.1)));
+  float strands = 0.5 + 0.8 * fbm5(vec3(d * 30.0, h * 40.0 + t * 0.1) + morph);
+  float prominences = reach > 1e-4 ? (1.0 - smoothstep(0.0, reach, h)) * strands : 0.0;
+  vec3 col = pal[5] * halo + pal[6] * (flames * 1.1 + prominences * 0.9);
+  return col * (1.0 - smoothstep(0.7, 1.0, r / 4.5));
+}
+vec3 star(vec2 p, vec4 s, vec3 pal[7]) {
+  if (s.z <= 0.0) return vec3(0.0);
+  vec2 q = (p - s.xy) / s.z;
+  float r = length(q);
+  if (r > 4.5) return vec3(0.0);
+  float t = uTime + s.w * 37.0;
+  float px = 1.5 / (uRes.y * s.z); // width of the soft edge, in star radii
+  vec3 col = vec3(0.0);
+  float disc = 1.0 - smoothstep(1.0 - px, 1.0, r);
+  if (disc < 1.0) col += corona(q, r, t, pal) * (1.0 - disc);
+  if (disc > 0.0) {
+    float rr = min(r, 0.9999);
+    col += surface(vec3(q / max(r, 1e-5) * rr, sqrt(1.0 - rr * rr)), t, pal) * disc;
+  }
+  return col;
+}
+void main() {
+  vec2 p = (gl_FragCoord.xy - 0.5 * uRes) / uRes.y;
+  vec3 col = star(p, uA, uPalA) + star(p, uB, uPalB);
+  // Bright parts roll off to white without changing hue, then to the screen's gamma.
+  float m = max(col.r, max(col.g, col.b));
+  if (m > 0.8) {
+    float k = (0.8 + 0.2 * (1.0 - exp(-(m - 0.8) / 0.2))) / m;
+    col = mix(col * k, vec3(1.0), 0.6 * (1.0 - exp(-(m - 0.8) * 0.5)));
+  }
+  gl_FragColor = vec4(pow(max(col, 0.0), vec3(1.0 / 2.2)), 1.0);
+}`;
+
+const starView = { gl: null, failed: false, raf: 0, uniforms: {} };
+
+function starPalette(rgb) {
+  // rgb: the star's colour, linear, 0-1.
+  const [r, g, b] = rgb;
+  const warm = r >= b; // Sun-like and cooler, or blue-white
+  const mul = (k) => [r * k, g * k, b * k];
+  const toWhite = (f, k) => [(r + (1 - r) * f) * k, (g + (1 - g) * f) * k, (b + (1 - b) * f) * k];
+  return [
+    warm ? [r * 0.8, g * 0.38, b * 0.14] : mul(0.42),
+    mul(1.05),
+    toWhite(0.25, 1.5),
+    toWhite(0.8, 2.6),
+    warm ? [r, g * 0.55, b * 0.2] : mul(0.6),
+    warm ? [r * 0.95, g * 0.45, b * 0.14] : mul(0.65),
+    warm ? [r * 1.8, g * 0.75, b * 0.22] : toWhite(0.3, 1.5),
+  ].flat();
+}
+
+function hexToLinear(hex) {
+  return [1, 3, 5].map((i) => {
+    const c = parseInt(hex.slice(i, i + 2), 16) / 255;
+    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  });
+}
+
+const SUN_COLOUR = [1.0, 0.76, 0.3];
+// Layout, in picture heights from the centre (the picture is 4:3).
+const STAR_AT = [-0.13, -0.05];
+const SUN_AT = [0.47, 0.3];
+const STAR_MAX = 0.26;
+const SUN_MAX = 0.1;
+const SMALLEST = 0.004; // about two pixels: nothing is drawn smaller than this
+
+function starGl(canvas) {
+  if (starView.gl || starView.failed) return starView.gl;
+  const gl = canvas.getContext('webgl', { antialias: false, alpha: false });
+  const compile = (type, src) => {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    return gl.getShaderParameter(sh, gl.COMPILE_STATUS) ? sh : null;
+  };
+  const vs = gl && compile(gl.VERTEX_SHADER, 'attribute vec2 a; void main() { gl_Position = vec4(a, 0.0, 1.0); }');
+  const fs = gl && compile(gl.FRAGMENT_SHADER, STAR_FRAG);
+  const prog = vs && fs && gl.createProgram();
+  if (prog) {
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+  }
+  if (!prog || !gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    starView.failed = true;
+    return null;
+  }
+  gl.useProgram(prog);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  const loc = gl.getAttribLocation(prog, 'a');
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+  for (const name of ['uRes', 'uTime', 'uA', 'uB', 'uPalA', 'uPalB']) starView.uniforms[name] = gl.getUniformLocation(prog, name);
+  starView.gl = gl;
+  return gl;
+}
+
+function stopStarPicture() {
+  cancelAnimationFrame(starView.raf);
+  starView.raf = 0;
+}
+
+/**
+ * Draw star s in the card, with the Sun in the top right corner at the same
+ * scale when the star's radius is known. Returns false when the browser cannot
+ * draw it (the card then falls back to a plain coloured disc).
+ */
+function showStarPicture(s, box) {
+  stopStarPicture();
+  const canvas = box.querySelector('canvas');
+  const gl = starGl(canvas);
+  if (!gl) return false;
+
+  const fact = (s.facts ?? []).find(([k]) => k === 'Radius');
+  const radius = fact ? Number(fact[1].replace(/[^0-9.]/g, '')) : NaN; // in Sun radii
+  const known = Number.isFinite(radius) && radius > 0;
+  const scale = known ? Math.min(STAR_MAX / radius, SUN_MAX) : 0; // picture heights per Sun radius
+  const starR = known ? Math.max(radius * scale, SMALLEST) : STAR_MAX;
+  const sunR = known ? Math.max(scale, SMALLEST) : 0;
+
+  const times = (n) => `${new Intl.NumberFormat('en-GB', { maximumSignificantDigits: 2 }).format(n)}×`;
+  const place = (el, at, r, text) => {
+    el.textContent = text;
+    el.hidden = !text;
+    el.style.left = `${((at[0] + 2 / 3) / (4 / 3)) * 100}%`;
+    el.style.top = `calc(${(0.5 - at[1] + r) * 100}% + 8px)`;
+  };
+  place(box.querySelector('.sunTag'), SUN_AT, sunR,
+    !known ? '' : scale < SMALLEST ? `Sun · really ${times(SMALLEST / scale)} smaller than this dot` : 'Sun, to scale');
+  place(box.querySelector('.starTag'), STAR_AT, starR,
+    known && radius * scale < SMALLEST ? `${s.name} · really ${times(SMALLEST / (radius * scale))} smaller than this dot` : '');
+
+  const u = starView.uniforms;
+  gl.uniform3fv(u.uPalA, new Float32Array(starPalette(hexToLinear(s.colour))));
+  gl.uniform3fv(u.uPalB, new Float32Array(starPalette(SUN_COLOUR)));
+  gl.uniform4f(u.uA, STAR_AT[0], STAR_AT[1], starR, (s.i % 97) / 97);
+  gl.uniform4f(u.uB, SUN_AT[0], SUN_AT[1], sunR, 0.31);
+
+  const still = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let last = 0;
+  const draw = (now) => {
+    starView.raf = still ? 0 : requestAnimationFrame(draw);
+    if (now - last < 30 && last) return; // about 30 pictures a second is plenty
+    last = now;
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    const w = Math.max(2, Math.round(canvas.clientWidth * dpr));
+    const h = Math.max(2, Math.round(canvas.clientHeight * dpr));
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    gl.viewport(0, 0, w, h);
+    gl.uniform2f(u.uRes, w, h);
+    gl.uniform1f(u.uTime, 40 + now / 1000);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  };
+  starView.raf = requestAnimationFrame(draw);
+  return true;
+}
+
+// Fallback picture of a star, where it cannot be drawn live: a glowing disc in its colour.
 function starPicture(colour) {
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 480"><defs><radialGradient id="g"><stop offset="0" stop-color="#fff"/><stop offset="0.16" stop-color="#fff"/><stop offset="0.24" stop-color="${colour}"/><stop offset="0.5" stop-color="${colour}" stop-opacity="0.25"/><stop offset="1" stop-color="${colour}" stop-opacity="0"/></radialGradient></defs><rect width="640" height="480" fill="#000"/><circle cx="320" cy="240" r="230" fill="url(#g)"/></svg>`;
   return `data:image/svg+xml,${encodeURIComponent(svg)}`;
@@ -314,8 +552,8 @@ function openStar(s) {
   open({
     section: 'stars', id: `star-${s.i}`, name: s.name, type: s.kind ? `Star · ${s.kind}` : 'Star',
     summary: `${s.name}${s.con ? `, in ${s.con},` : ''} lies ${ly(s.ly).replace(' ly', ' light-years')} from the Sun.`,
-    image: starPicture(s.colour), imageKind: 'artwork', credit: null, facts: s.facts ?? [],
-    note: 'Position and brightness are from the HYG star catalogue (CC BY-SA 4.0). Temperature and radius are estimated from the star’s colour and brightness. The picture is only the star’s colour, not a photograph.',
+    image: starPicture(s.colour), imageKind: 'artwork', credit: null, facts: s.facts ?? [], star: s,
+    note: 'Position and brightness are from the HYG star catalogue (CC BY-SA 4.0). Temperature and radius are estimated from the star’s colour and brightness. The picture is a drawing in the star’s own colour, not a photograph; where the star’s radius is known, the Sun is drawn beside it at the same scale.',
   });
 }
 
@@ -413,6 +651,7 @@ try {
   });
   $('#detail .close').addEventListener('click', closeDetail);
   $('#detail').addEventListener('click', (ev) => { if (ev.target === ev.currentTarget) closeDetail(); }); // click on the backdrop
+  $('#detail').addEventListener('close', stopStarPicture);
   $('#detail').addEventListener('close', () => history.replaceState(null, '', location.pathname + location.search));
   watchSections();
 
