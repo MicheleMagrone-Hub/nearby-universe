@@ -85,7 +85,10 @@
 
   /* ---- detail view ---- */
   dialog { border: 1px solid var(--line2); border-radius: 12px; padding: 0; background: var(--panel); color: var(--text);
-           width: min(1040px, calc(100vw - 24px)); max-height: calc(100vh - 24px); }
+           width: min(1040px, calc(100vw - 24px)); max-height: calc(100vh - 24px); max-height: calc(100dvh - 24px);
+           overscroll-behavior: contain; }
+  /* While a card is open the page behind it stays still. */
+  html:has(dialog[open]) { overflow: hidden; }
   dialog::backdrop { background: rgba(0, 0, 0, 0.82); }
   .detail { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); }
   .detail .big { background: #000; display: flex; align-items: center; justify-content: center; min-height: 300px; }
@@ -97,7 +100,7 @@
   .detail .starView svg text { font-size: 12px; fill: #c9d4ea; stroke: rgba(0, 0, 0, 0.75); stroke-width: 3px; paint-order: stroke; }
   .detail .starView .sunTag { left: auto !important; right: 10px; transform: none; }
   .detail .big img { width: 100%; height: auto; max-height: calc(100vh - 40px); object-fit: contain; display: block; }
-  .detail .info { padding: 18px 20px 20px; overflow: auto; max-height: calc(100vh - 26px); }
+  .detail .info { padding: 18px 20px 20px; overflow: auto; max-height: calc(100vh - 26px); max-height: calc(100dvh - 26px); overscroll-behavior: contain; }
   .detail h2 { margin: 0; font-size: 22px; }
   .detail .kind { font-size: 13.5px; margin-bottom: 10px; }
   .detail p { margin: 0 0 12px; color: #c4d0e4; }
@@ -122,8 +125,15 @@
     .grid { grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 10px; }
     .desc { display: none; }
     .detail { grid-template-columns: 1fr; }
-    .detail .info { max-height: none; }
-    dialog { overflow: auto; }
+    .detail .info { max-height: none; overflow: visible; }
+    /* On a phone the card's contents scroll inside it, so the close button,
+       which belongs to the card and not to the scrolling part, stays in reach. */
+    dialog[open] { display: flex; flex-direction: column; overflow: hidden; }
+    .detail { display: block; overflow-y: auto; overscroll-behavior: contain; min-height: 0; -webkit-overflow-scrolling: touch; }
+    .detail .big { min-height: 0; display: block; }
+    .detail .big img { margin: 0 auto; width: auto; max-width: 100%; }
+    .detail .big img { max-height: 55vh; max-height: 55dvh; }
+    .close { top: 8px; right: 8px; min-width: 44px; min-height: 44px; font-size: 24px; z-index: 2; }
   }
 </style>
 <meta name="robots" content="noindex" />
@@ -314,6 +324,7 @@ function open(e) {
   history.replaceState(null, '', `#${e.section}/${e.id}`);
   if (!dlg.open) dlg.showModal();
   $('.info', dlg).scrollTop = 0;
+  $('.detail', dlg).scrollTop = 0; // on a phone it is the whole card that scrolls
   // A star is drawn live; if the browser cannot, its plain coloured disc stays.
   if (e.star && !showStarPicture(e.star, view)) { view.hidden = true; img.hidden = false; }
 }
