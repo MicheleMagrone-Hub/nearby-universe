@@ -56,6 +56,9 @@
           font: inherit; color: inherit; padding: 0; }
   .card:hover, .card:focus-visible { border-color: #4d6fa8; transform: translateY(-2px); outline: none; }
   .pic { background: #000; aspect-ratio: 4 / 3; display: block; width: 100%; overflow: hidden; /* keeps tall pictures inside the 4:3 frame */ }
+  .pic { position: relative; }
+  .pic canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  .pic .turn { position: absolute; left: 8px; bottom: 5px; font-size: 11px; color: #93a4c2; text-shadow: 0 0 5px #000, 0 0 2px #000; pointer-events: none; }
   .pic img { width: 100%; height: 100%; object-fit: contain; display: block; }
   .body { padding: 10px 12px 12px; display: flex; flex-direction: column; gap: 3px; flex: 1; }
   .name { font-size: 16px; font-weight: 600; }
@@ -200,7 +203,7 @@
 <main id="main" hidden>
   <section id="solar">
     <h2>Solar System <small></small></h2>
-    <p class="intro">The Sun, the eight planets, Pluto and thirty moons. Pictures are globes rendered from spacecraft maps of each surface.</p>
+    <p class="intro">The Sun, the eight planets, Pluto and thirty moons. Pictures are globes rendered from spacecraft maps of each surface, each turning at its true rate with time running at 5 minutes per second.</p>
     <div class="grid"></div>
     <div class="empty">No match in the solar system.</div>
   </section>
@@ -298,6 +301,7 @@ function card(e) {
       ${e.credit ? `<span class="credit" title="${esc(`${e.credit.text} · ${e.credit.licence}`)}">${KIND_LABEL[e.imageKind]}: ${creditHtml(e.credit, false)}</span>` : ''}
     </span>`;
   el.addEventListener('click', () => open(e));
+  if (e.globe) liveThumb(e, el.querySelector('.pic'));
   e.el = el;
   // Text the search box looks through: name, catalogue numbers, type, parent system.
   e.haystack = fold([e.name, ...(e.catalog ?? []), e.type, e.group].join(' '));
@@ -455,22 +459,45 @@ void main() {
   gl_FragColor = vec4(pow(clamp(col, 0.0, 1.0), vec3(1.0 / 2.2)), 1.0);
 }`;
 
-const globeView = { gl: null, failed: false, raf: 0, ticket: 0, programs: {}, textures: new Map(), blank: null };
+// One drawing surface, never shown, serves every turning world on the page:
+// each picture is drawn on it and then copied to its own place. (A page may
+// only have a handful of WebGL surfaces, and maps cannot be shared between them.)
+const globeView = {
+  gl: null, failed: false, canvas: null, programs: {}, textures: new Map(), blank: null,
+  thumbs: [], card: null, raf: 0, lastThumbs: 0, lastCard: 0, epoch: performance.now(),
+};
 const GLOBE_UNIFORMS = ['uRes', 'uHalf', 'uD', 'uUp', 'uRight', 'uL', 'uRadii', 'uTex', 'uNight', 'uClouds', 'uRing', 'uShape',
-  'uHasTex', 'uEarth', 'uSun', 'uShaped', 'uShapeMin', 'uColour', 'uTint', 'uSat', 'uSoft', 'uAtmo', 'uRingSpan'];
+  'uHasTex', 'uEarth', 'uSun', 'uShapeMin', 'uColour', 'uTint', 'uSat', 'uSoft', 'uAtmo', 'uRingSpan'];
+const GLOBE_MAX = [1600, 1200]; // size of the drawing surface
 
-function globeGl(canvas) {
+/** Put the still pictures back (the browser cannot, or can no longer, draw live). */
+function globesOff() {
+  globeView.failed = true;
+  globeView.gl = null;
+  for (const t of globeView.thumbs) { t.canvas.hidden = true; t.img.hidden = false; t.label.hidden = true; }
+  const c = globeView.card;
+  if (c) { c.box.hidden = true; c.still.hidden = false; }
+  globeView.card = null;
+}
+
+function globeGl() {
   if (globeView.gl || globeView.failed) return globeView.gl;
-  const gl = canvas.getContext('webgl', { antialias: false, alpha: false });
+  const canvas = document.createElement('canvas');
+  [canvas.width, canvas.height] = GLOBE_MAX;
+  const gl = canvas.getContext('webgl', { antialias: false, alpha: false, preserveDrawingBuffer: true });
   if (!gl) {
     globeView.failed = true;
     return null;
   }
+  canvas.addEventListener('webglcontextlost', globesOff);
   gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
   globeView.blank = gl.createTexture();
   gl.bindTexture(gl.TEXTURE_2D, globeView.blank);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255, 255, 255, 255]));
+  globeView.canvas = canvas;
   globeView.gl = gl;
   return gl;
 }
@@ -502,8 +529,6 @@ function globeProgram(gl, shaped) {
     console.warn('turning globe: cannot be drawn here', prog ? gl.getProgramInfoLog(prog) : '');
     return (globeView.programs[key] = null);
   }
-  gl.enableVertexAttribArray(0);
-  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
   const u = { program: prog };
   for (const name of GLOBE_UNIFORMS) u[name] = gl.getUniformLocation(prog, name);
   return (globeView.programs[key] = u);
@@ -516,7 +541,9 @@ function globeTexture(gl, url) {
     globeView.textures.set(url, new Promise((resolve, reject) => {
       const img = new Image();
       img.onload = () => {
+        if (globeView.gl !== gl) { reject(new Error('drawing surface lost')); return; }
         const tex = gl.createTexture();
+        gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, tex);
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
@@ -532,74 +559,35 @@ function globeTexture(gl, url) {
   return globeView.textures.get(url);
 }
 
-function stopGlobe() {
-  globeView.ticket++;
-  cancelAnimationFrame(globeView.raf);
-  globeView.raf = 0;
+/** The maps of one world: the small ones for the list, the full ones for its card. */
+function globeMaps(gl, g, small) {
+  const pick = (k) => (small && g.small?.[k]) || g[k];
+  return Promise.all([pick('tex'), pick('night'), pick('clouds'), g.ring?.tex, g.shape?.tex].map((url) => globeTexture(gl, url)));
 }
 
 /** How long one turn takes on the page, in words. */
 function turnTime(hours) {
   const s = (Math.abs(hours) * 3600) / TIME_RATE;
   const n = (v) => new Intl.NumberFormat('en-GB', { maximumSignificantDigits: 2 }).format(v);
-  if (s < 90) return `${n(s)} seconds`;
-  if (s < 5400) return `${n(s / 60)} minutes`;
-  if (s < 129600) return `${n(s / 3600)} hours`;
-  return `${n(s / 86400)} days`;
+  const of = (v, unit) => `${n(v)} ${unit}${n(v) === '1' ? '' : 's'}`;
+  if (s < 90) return of(s, 'second');
+  if (s < 5400) return of(s / 60, 'minute');
+  if (s < 129600) return of(s / 3600, 'hour');
+  return of(s / 86400, 'day');
 }
 
-/**
- * Draw entry e's world turning in the card. The still picture stays until the
- * maps have arrived, and for good if the browser cannot draw the live one.
- */
-async function showGlobe(e, box, still) {
-  stopGlobe();
-  const g = e.globe;
-  const canvas = box.querySelector('canvas');
-  const gl = globeGl(canvas);
-  if (!gl) return;
-  const ticket = globeView.ticket;
-  let maps;
-  try {
-    maps = await Promise.all([g.tex, g.night, g.clouds, g.ring?.tex, g.shape?.tex].map((url) => globeTexture(gl, url)));
-  } catch (err) {
-    console.warn('turning globe: a map did not load', err);
-    return;
-  }
-  if (ticket !== globeView.ticket) return; // another card was opened meanwhile
-
-  const u = globeProgram(gl, !!g.shape);
-  if (!u) return;
-  gl.useProgram(u.program);
-  maps.forEach((tex, i) => {
-    gl.activeTexture(gl.TEXTURE0 + i);
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-  });
-  ['uTex', 'uNight', 'uClouds', 'uRing', 'uShape'].forEach((name, i) => gl.uniform1i(u[name], i));
+// The view, as in the still pictures: from a little above the equator, lit
+// from the upper left.
+function globeViewOf(g) {
+  if (g.view) return g.view;
   const radii = g.shape ? [1, 1, 1] : g.radii;
-  gl.uniform3fv(u.uRadii, radii);
-  gl.uniform1f(u.uHasTex, g.tex ? 1 : 0);
-  gl.uniform1f(u.uEarth, g.night ? 1 : 0);
-  gl.uniform1f(u.uSun, g.sun ? 1 : 0);
-  gl.uniform1f(u.uShaped, g.shape ? 1 : 0);
-  gl.uniform1f(u.uShapeMin, g.shape?.min ?? 1);
-  gl.uniform3fv(u.uColour, g.colour);
-  gl.uniform3fv(u.uTint, g.tint);
-  gl.uniform1f(u.uSat, g.saturation);
-  gl.uniform1f(u.uSoft, g.soft);
-  gl.uniform4fv(u.uAtmo, g.atmo ?? [0, 0, 0, 0]);
-  gl.uniform3f(u.uRingSpan, g.ring?.inner ?? 0, g.ring?.outer ?? 0, g.ring ? 1 : 0);
-
-  // The view, as in the still picture: from a little above the equator, lit
-  // from the upper left.
   const t = (g.tiltDeg * Math.PI) / 180;
-  const D0 = [Math.cos(t), Math.sin(t), 0];
-  const up0 = [-Math.sin(t), Math.cos(t), 0];
-  const right0 = [0, 0, -1];
-  const mix = (a, b, c) => [0, 1, 2].map((i) => -0.62 * a[i] + 0.34 * b[i] + 0.71 * c[i]);
+  const D = [Math.cos(t), Math.sin(t), 0];
+  const up = [-Math.sin(t), Math.cos(t), 0];
+  const right = [0, 0, -1];
   const len = (v) => Math.hypot(...v);
-  let L0 = mix(right0, up0, D0);
-  L0 = L0.map((v) => v / len(L0));
+  let L = [0, 1, 2].map((i) => -0.62 * right[i] + 0.34 * up[i] + 0.71 * D[i]);
+  L = L.map((v) => v / len(L));
   const scaled = (v) => len(v.map((x, i) => x * radii[i]));
   let halfW;
   let halfH;
@@ -607,42 +595,161 @@ async function showGlobe(e, box, still) {
     halfW = g.ring.outer * 1.04;
     halfH = halfW * 0.75;
   } else {
-    halfH = Math.max(scaled(up0), scaled(right0) * 0.75) / g.fill;
+    halfH = Math.max(scaled(up), scaled(right) * 0.75) / g.fill;
     halfW = halfH / 0.75;
   }
-  gl.uniform2f(u.uHalf, halfW, halfH);
+  return (g.view = { radii, D, up, right, L, halfW, halfH });
+}
 
-  const tag = box.querySelector('.tag');
-  tag.textContent = g.turnHours ? `Turning at 5 minutes per second · one turn every ${turnTime(g.turnHours)}` : '';
+const stillMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-  const begun = performance.now();
-  const frozen = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  // Turn the viewer round the body instead of the body itself: everything is
-  // worked out in the body's own frame. Seen from the north, a body turns
-  // anticlockwise, so the viewer goes round clockwise.
-  const turned = (v, a) => [v[0] * Math.cos(a) + v[2] * Math.sin(a), v[1], -v[0] * Math.sin(a) + v[2] * Math.cos(a)];
-  let last = 0;
-  const draw = (now) => {
-    globeView.raf = frozen ? 0 : requestAnimationFrame(draw);
-    if (last && now - last < 30) return;
-    last = now;
-    const simHours = ((now - begun) / 1000) * (TIME_RATE / 3600);
-    const angle = (g.lonDeg * Math.PI) / 180 - (g.turnHours ? (2 * Math.PI * simHours) / g.turnHours : 0);
-    gl.uniform3fv(u.uD, turned(D0, angle));
-    gl.uniform3fv(u.uUp, turned(up0, angle));
-    gl.uniform3fv(u.uRight, turned(right0, angle));
-    gl.uniform3fv(u.uL, turned(L0, angle));
-    const dpr = Math.min(Math.max(window.devicePixelRatio || 1, 2), 2);
-    const w = Math.max(2, Math.round(canvas.clientWidth * dpr));
-    const h = Math.max(2, Math.round(canvas.clientHeight * dpr));
-    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
-    gl.viewport(0, 0, w, h);
-    gl.uniform2f(u.uRes, w, h);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
+/**
+ * Which way the world faces at page time `now` (its longitude under the
+ * viewer, in radians). Seen from the north a world turns anticlockwise, so
+ * the longitude under a viewer who stays put goes down.
+ */
+function globeAngle(g, now) {
+  const simHours = stillMotion ? 0 : ((now - globeView.epoch) / 1000) * (TIME_RATE / 3600);
+  return (g.lonDeg * Math.PI) / 180 - (g.turnHours ? (2 * Math.PI * simHours) / g.turnHours : 0);
+}
+
+/** Draw world g, facing `angle`, onto an ordinary canvas at its shown size. */
+function drawGlobe(g, maps, target, angle) {
+  const gl = globeView.gl;
+  const u = gl && globeProgram(gl, !!g.shape);
+  if (!u) return false;
+  const dpr = Math.min(Math.max(window.devicePixelRatio || 1, 1.5), 2); // drawn larger than shown: smoother edges
+  const frame = target.hidden ? target.parentElement : target; // (a picture not shown yet has no size of its own)
+  let w = Math.round(frame.clientWidth * dpr);
+  let h = Math.round(frame.clientHeight * dpr);
+  if (w < 2 || h < 2) return false;
+  const fit = Math.min(1, GLOBE_MAX[0] / w, GLOBE_MAX[1] / h);
+  w = Math.floor(w * fit);
+  h = Math.floor(h * fit);
+  if (target.width !== w || target.height !== h) { target.width = w; target.height = h; }
+
+  gl.useProgram(u.program);
+  maps.forEach((tex, i) => {
+    gl.activeTexture(gl.TEXTURE0 + i);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+  });
+  ['uTex', 'uNight', 'uClouds', 'uRing', 'uShape'].forEach((name, i) => gl.uniform1i(u[name], i));
+  const v = globeViewOf(g);
+  gl.uniform3fv(u.uRadii, v.radii);
+  gl.uniform1f(u.uHasTex, g.tex ? 1 : 0);
+  gl.uniform1f(u.uEarth, g.night ? 1 : 0);
+  gl.uniform1f(u.uSun, g.sun ? 1 : 0);
+  gl.uniform1f(u.uShapeMin, g.shape?.min ?? 1);
+  gl.uniform3fv(u.uColour, g.colour);
+  gl.uniform3fv(u.uTint, g.tint);
+  gl.uniform1f(u.uSat, g.saturation);
+  gl.uniform1f(u.uSoft, g.soft);
+  gl.uniform4fv(u.uAtmo, g.atmo ?? [0, 0, 0, 0]);
+  gl.uniform3f(u.uRingSpan, g.ring?.inner ?? 0, g.ring?.outer ?? 0, g.ring ? 1 : 0);
+  gl.uniform2f(u.uHalf, v.halfW, v.halfH);
+  // The viewer is turned round the world, not the world itself: everything
+  // is worked out in the world's own frame.
+  const turned = (p) => [p[0] * Math.cos(angle) + p[2] * Math.sin(angle), p[1], -p[0] * Math.sin(angle) + p[2] * Math.cos(angle)];
+  gl.uniform3fv(u.uD, turned(v.D));
+  gl.uniform3fv(u.uUp, turned(v.up));
+  gl.uniform3fv(u.uRight, turned(v.right));
+  gl.uniform3fv(u.uL, turned(v.L));
+  gl.viewport(0, 0, w, h);
+  gl.uniform2f(u.uRes, w, h);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  target.getContext('2d').drawImage(globeView.canvas, 0, GLOBE_MAX[1] - h, w, h, 0, 0, w, h);
+  return true;
+}
+
+function globeTick(now) {
+  globeView.raf = requestAnimationFrame(globeTick);
+  if (globeView.failed || document.hidden) return;
+  const card = globeView.card;
+  if (card?.maps && now - globeView.lastCard >= 30) {
+    globeView.lastCard = now;
+    const angle = globeAngle(card.g, now);
+    if (angle !== card.angle || card.fresh) {
+      if (!drawGlobe(card.g, card.maps, card.canvas, angle)) return;
+      card.angle = angle;
+      card.fresh = false;
+    }
+  }
+  // The list: only the pictures in view, and only once they have turned by
+  // half a pixel, so the slow worlds cost nothing. Not while a card covers it.
+  if ($('#detail').open || now - globeView.lastThumbs < 50) return;
+  globeView.lastThumbs = now;
+  for (const t of globeView.thumbs) {
+    if (!t.seen || !t.maps) continue;
+    const angle = globeAngle(t.g, now);
+    const width = t.pic.clientWidth;
+    if (t.angle !== null && width === t.width && Math.abs(angle - t.angle) * width < 1.2) continue;
+    if (!drawGlobe(t.g, t.maps, t.canvas, angle)) continue;
+    t.angle = angle;
+    t.width = width;
+    if (t.canvas.hidden) { t.canvas.hidden = false; t.img.hidden = true; t.label.hidden = false; }
+  }
+}
+
+const globeWatch = 'IntersectionObserver' in window ? new IntersectionObserver((seen) => {
+  for (const s of seen) {
+    const t = globeView.thumbs.find((x) => x.pic === s.target);
+    if (!t) continue;
+    t.seen = s.isIntersecting;
+    if (t.seen && !t.asked) {
+      // First time in view: fetch its small maps.
+      t.asked = true;
+      const gl = globeGl();
+      if (gl) globeMaps(gl, t.g, true).then((maps) => { t.maps = maps; }, () => {});
+    }
+  }
+}, { rootMargin: '200px' }) : null;
+
+/** Make a world's picture in the list a live, turning one. */
+function liveThumb(e, pic) {
+  if (!globeWatch || globeView.failed) return;
+  const canvas = document.createElement('canvas');
+  canvas.hidden = true;
+  const label = document.createElement('span');
+  label.className = 'turn';
+  label.hidden = true;
+  label.textContent = e.globe.turnHours ? `one turn: ${turnTime(e.globe.turnHours)}` : '';
+  pic.append(canvas, label);
+  globeView.thumbs.push({ g: e.globe, pic, img: pic.querySelector('img'), canvas, label, maps: null, seen: false, asked: false, angle: null, width: 0 });
+  globeWatch.observe(pic);
+  if (!globeView.raf) globeView.raf = requestAnimationFrame(globeTick);
+}
+
+function stopGlobe() {
+  globeView.card = null;
+}
+
+/**
+ * Draw entry e's world turning in its card. The still picture stays until the
+ * maps have arrived, and for good if the browser cannot draw the live one.
+ */
+async function showGlobe(e, box, still) {
+  stopGlobe();
+  const g = e.globe;
+  const gl = globeGl();
+  if (!gl) return;
+  const card = { g, box, still, canvas: box.querySelector('canvas'), maps: null, angle: null, fresh: true };
+  globeView.card = card;
+  box.querySelector('.tag').textContent = g.turnHours ? `Turning at 5 minutes per second · one turn every ${turnTime(g.turnHours)}` : '';
+  if (!globeView.raf) globeView.raf = requestAnimationFrame(globeTick);
+  const use = (maps) => {
+    if (globeView.card !== card) return; // another card was opened meanwhile
+    card.maps = maps;
+    card.fresh = true;
+    still.hidden = true;
+    box.hidden = false;
   };
-  still.hidden = true;
-  box.hidden = false;
-  globeView.raf = requestAnimationFrame(draw);
+  // The small maps first (usually already here, from the list), then the full ones.
+  try {
+    use(await globeMaps(gl, g, true));
+    use(await globeMaps(gl, g, false));
+  } catch (err) {
+    console.warn('turning globe: a map did not load', err);
+  }
 }
 
 // ---- star picture: a drawn, living star with the Sun beside it at the same scale ----
