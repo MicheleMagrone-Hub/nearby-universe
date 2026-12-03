@@ -92,6 +92,9 @@
   .detail .starView { position: relative; width: 100%; aspect-ratio: 4 / 3; max-height: calc(100vh - 40px); }
   .detail .starView canvas { width: 100%; height: 100%; display: block; }
   .detail .starView .tag { position: absolute; transform: translateX(-50%); font-size: 12px; color: #c9d4ea; white-space: nowrap; text-shadow: 0 0 6px #000, 0 0 2px #000; pointer-events: none; }
+  .detail .starView svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  .detail .starView svg circle { fill: none; stroke: rgba(170, 195, 240, 0.55); stroke-width: 1; stroke-dasharray: 4 3; vector-effect: non-scaling-stroke; }
+  .detail .starView svg text { font-size: 12px; fill: #c9d4ea; stroke: rgba(0, 0, 0, 0.75); stroke-width: 3px; paint-order: stroke; }
   .detail .starView .sunTag { left: auto !important; right: 10px; transform: none; }
   .detail .big img { width: 100%; height: auto; max-height: calc(100vh - 40px); object-fit: contain; display: block; }
   .detail .info { padding: 18px 20px 20px; overflow: auto; max-height: calc(100vh - 26px); }
@@ -195,6 +198,7 @@
     <div class="starTops">
       <div class="box"><h3>Nearest</h3><table id="nearest"></table></div>
       <div class="box"><h3>Brightest in our sky</h3><table id="brightest"></table></div>
+      <div class="box"><h3>Largest (estimated size)</h3><table id="largest"></table></div>
     </div>
     <div class="tableWrap">
       <table id="starTable">
@@ -233,7 +237,7 @@
 <dialog id="detail" aria-label="Details">
   <button class="close" type="button" aria-label="Close">×</button>
   <div class="detail">
-    <div class="big"><img alt="" /><div class="starView" hidden><canvas></canvas><span class="tag sunTag" hidden></span><span class="tag starTag" hidden></span></div></div>
+    <div class="big"><img alt="" /><div class="starView" hidden><canvas></canvas><svg viewBox="-320 -240 640 480" aria-hidden="true"></svg><span class="tag sunTag" hidden></span><span class="tag starTag" hidden></span></div></div>
     <div class="info"></div>
   </div>
 </dialog>
@@ -450,6 +454,18 @@ const STAR_MAX = 0.26;
 const SUN_MAX = 0.1;
 const SMALLEST = 0.004; // about two pixels: nothing is drawn smaller than this
 
+// Orbits of the Sun's planets: name, radius in astronomical units, and the
+// direction (degrees) in which its name is written so the names do not pile up.
+const ORBITS = [['Mercury', 0.387, 200], ['Venus', 0.723, 340], ['Earth', 1, 90], ['Mars', 1.524, 250], ['Jupiter', 5.203, 60], ['Saturn', 9.58, 120]];
+const SUN_RADII_PER_AU = 215.03;
+
+/** A star's estimated radius in Sun radii, read from its facts; null if not known. */
+function starRadius(s) {
+  const fact = (s.facts ?? []).find(([k]) => k === 'Radius');
+  const r = fact ? Number(fact[1].replace(/[^0-9.]/g, '')) : NaN;
+  return Number.isFinite(r) && r > 0 ? r : null;
+}
+
 function starGl(canvas) {
   if (starView.gl || starView.failed) return starView.gl;
   const gl = canvas.getContext('webgl', { antialias: false, alpha: false });
@@ -498,12 +514,33 @@ function showStarPicture(s, box) {
   const gl = starGl(canvas);
   if (!gl) return false;
 
-  const fact = (s.facts ?? []).find(([k]) => k === 'Radius');
-  const radius = fact ? Number(fact[1].replace(/[^0-9.]/g, '')) : NaN; // in Sun radii
-  const known = Number.isFinite(radius) && radius > 0;
-  const scale = known ? Math.min(STAR_MAX / radius, SUN_MAX) : 0; // picture heights per Sun radius
-  const starR = known ? Math.max(radius * scale, SMALLEST) : STAR_MAX;
-  const sunR = known ? Math.max(scale, SMALLEST) : 0;
+  const radius = starRadius(s); // in Sun radii
+  const known = radius !== null;
+  let scale = known ? Math.min(STAR_MAX / radius, SUN_MAX) : 0; // picture heights per Sun radius
+  // A star so large that the Sun would be a speck beside it is shown instead
+  // in the middle of the Sun's planets' orbits, at the same scale.
+  const orbits = known && scale < SMALLEST;
+  const svg = box.querySelector('svg');
+  let starAt = STAR_AT;
+  let starR = known ? Math.max(radius * scale, SMALLEST) : STAR_MAX;
+  let sunR = known ? Math.max(scale, SMALLEST) : 0;
+  svg.innerHTML = '';
+  if (orbits) {
+    const au = radius / SUN_RADII_PER_AU;
+    const reach = (ORBITS.find(([, a]) => a > au) ?? [null, au])[1];
+    const perAu = 0.44 / reach; // picture heights per astronomical unit
+    starAt = [0, 0];
+    starR = au * perAu;
+    sunR = 0;
+    scale = 1; // (only so the labels below read as "to scale")
+    svg.innerHTML = ORBITS.filter(([, a]) => a <= reach).map(([name, a, deg]) => {
+      const r = a * perAu * 480;
+      const x = r * Math.cos((deg * Math.PI) / 180);
+      const y = -r * Math.sin((deg * Math.PI) / 180);
+      const anchor = x > 4 ? 'start' : x < -4 ? 'end' : 'middle';
+      return `<circle r="${r.toFixed(1)}"/><text x="${(x + Math.sign(x) * 4).toFixed(1)}" y="${(y + (y > 0 ? 13 : -5)).toFixed(1)}" text-anchor="${anchor}">${name}</text>`;
+    }).join('');
+  }
 
   const times = (n) => `${new Intl.NumberFormat('en-GB', { maximumSignificantDigits: 2 }).format(n)}×`;
   const place = (el, at, r, text) => {
@@ -513,14 +550,15 @@ function showStarPicture(s, box) {
     el.style.top = `calc(${(0.5 - at[1] + r) * 100}% + 8px)`;
   };
   place(box.querySelector('.sunTag'), SUN_AT, sunR,
-    !known ? '' : scale < SMALLEST ? `Sun · really ${times(SMALLEST / scale)} smaller than this dot` : 'Sun, to scale');
+    !known ? '' : orbits ? 'Orbits of the Sun’s planets, to scale' : scale < SMALLEST ? `Sun · really ${times(SMALLEST / scale)} smaller than this dot` : 'Sun, to scale');
+  if (orbits) box.querySelector('.sunTag').style.top = '10px';
   place(box.querySelector('.starTag'), STAR_AT, starR,
-    known && radius * scale < SMALLEST ? `${s.name} · really ${times(SMALLEST / (radius * scale))} smaller than this dot` : '');
+    known && !orbits && radius * scale < SMALLEST ? `${s.name} · really ${times(SMALLEST / (radius * scale))} smaller than this dot` : '');
 
   const u = starView.uniforms;
   gl.uniform3fv(u.uPalA, new Float32Array(starPalette(hexToLinear(s.colour))));
   gl.uniform3fv(u.uPalB, new Float32Array(starPalette(SUN_COLOUR)));
-  gl.uniform4f(u.uA, STAR_AT[0], STAR_AT[1], starR, (s.i % 97) / 97);
+  gl.uniform4f(u.uA, starAt[0], starAt[1], starR, (s.i % 97) / 97);
   gl.uniform4f(u.uB, SUN_AT[0], SUN_AT[1], sunR, 0.31);
 
   const still = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -553,7 +591,7 @@ function openStar(s) {
     section: 'stars', id: `star-${s.i}`, name: s.name, type: s.kind ? `Star · ${s.kind}` : 'Star',
     summary: `${s.name}${s.con ? `, in ${s.con},` : ''} lies ${ly(s.ly).replace(' ly', ' light-years')} from the Sun.`,
     image: starPicture(s.colour), imageKind: 'artwork', credit: null, facts: s.facts ?? [], star: s,
-    note: 'Position and brightness are from the HYG star catalogue (CC BY-SA 4.0). Temperature and radius are estimated from the star’s colour and brightness. The picture is a drawing in the star’s own colour, not a photograph; where the star’s radius is known, the Sun is drawn beside it at the same scale.',
+    note: 'Position and brightness are from the HYG star catalogue (CC BY-SA 4.0). Temperature and radius are estimated from the star’s colour and brightness. The picture is a drawing in the star’s own colour, not a photograph; where the star’s radius is known, the Sun is drawn beside it at the same scale or, for the largest stars, the orbits of the Sun’s planets.',
   });
 }
 
@@ -584,10 +622,11 @@ function renderStarTable() {
 }
 
 function renderStars(data) {
-  stars = data.list.map((s, i) => ({ ...s, i, haystack: fold(`${s.name} ${s.con} ${s.spect}`) }));
+  stars = data.list.map((s, i) => ({ ...s, i, radius: starRadius(s), haystack: fold(`${s.name} ${s.con} ${s.spect}`) }));
   $('#starIntro').textContent = `${nf.format(data.total)} real stars from the HYG catalogue, each at its measured position in three dimensions. ${nf.format(data.named)} of them have proper names, listed below.`;
   const mini = (list, value) => list.map((s) => `<tr data-star="${s.i}">${starRow(s)}<td class="num" style="color:var(--dim)">${value(s)}</td><td style="color:var(--faint)">${esc(s.con)}</td></tr>`).join('');
   $('#nearest').innerHTML = mini([...stars].sort((a, b) => a.ly - b.ly).slice(0, 8), (s) => ly(s.ly));
+  $('#largest').innerHTML = mini([...stars].filter((s) => s.radius).sort((a, b) => b.radius - a.radius).slice(0, 8), (s) => `${nf.format(s.radius)} × Sun`);
   $('#brightest').innerHTML = mini([...stars].filter((s) => s.mag != null).sort((a, b) => a.mag - b.mag).slice(0, 8), (s) => `mag ${s.mag.toFixed(2)}`);
   $('#starSource').innerHTML = `Star data: ${creditHtml(data.source)}. Distance in light-years from the Sun; magnitude as seen from Earth (smaller is brighter).`;
   for (const th of document.querySelectorAll('#starTable th')) {
