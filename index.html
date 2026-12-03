@@ -93,6 +93,9 @@
   .detail { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); }
   .detail .big { background: #000; display: flex; align-items: center; justify-content: center; min-height: 300px; }
   .detail .starView { position: relative; width: 100%; aspect-ratio: 4 / 3; max-height: calc(100vh - 40px); }
+  .detail .globeView { position: relative; width: 100%; aspect-ratio: 4 / 3; max-height: calc(100vh - 40px); }
+  .detail .globeView canvas { width: 100%; height: 100%; display: block; }
+  .detail .globeView .tag { position: absolute; left: 10px; bottom: 8px; font-size: 12px; color: #9fb0cc; text-shadow: 0 0 6px #000, 0 0 2px #000; pointer-events: none; }
   .detail .starView canvas { width: 100%; height: 100%; display: block; }
   .detail .starView .tag { position: absolute; transform: translateX(-50%); font-size: 12px; color: #c9d4ea; white-space: nowrap; text-shadow: 0 0 6px #000, 0 0 2px #000; pointer-events: none; }
   .detail .starView svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
@@ -247,7 +250,7 @@
 <dialog id="detail" aria-label="Details">
   <button class="close" type="button" aria-label="Close">×</button>
   <div class="detail">
-    <div class="big"><img alt="" /><div class="starView" hidden><canvas></canvas><svg viewBox="-320 -240 640 480" aria-hidden="true"></svg><span class="tag sunTag" hidden></span><span class="tag starTag" hidden></span></div></div>
+    <div class="big"><img alt="" /><div class="globeView" hidden><canvas></canvas><span class="tag"></span></div><div class="starView" hidden><canvas></canvas><svg viewBox="-320 -240 640 480" aria-hidden="true"></svg><span class="tag sunTag" hidden></span><span class="tag starTag" hidden></span></div></div>
     <div class="info"></div>
   </div>
 </dialog>
@@ -309,6 +312,8 @@ function open(e) {
   img.src = e.image;
   img.alt = e.name;
   stopStarPicture();
+  stopGlobe();
+  $('.globeView', dlg).hidden = true;
   view.hidden = !e.star;
   img.hidden = !!e.star;
   const rows = e.facts.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`).join('');
@@ -327,6 +332,317 @@ function open(e) {
   $('.detail', dlg).scrollTop = 0; // on a phone it is the whole card that scrolls
   // A star is drawn live; if the browser cannot, its plain coloured disc stays.
   if (e.star && !showStarPicture(e.star, view)) { view.hidden = true; img.hidden = false; }
+  if (e.globe) showGlobe(e, $('.globeView', dlg), img);
+}
+
+// ---- turning globe: a world drawn live from its surface map, turning on its axis ----
+// Time runs 300 times faster than real (5 minutes every second), so each world
+// turns at its true rate relative to the others.
+
+const TIME_RATE = 300;
+
+const GLOBE_FRAG = `
+precision highp float;
+uniform vec2 uRes;
+uniform vec2 uHalf;      // half-size of the picture, in body radii
+uniform vec3 uD, uUp, uRight, uL; // towards the viewer, up, right, towards the light: in the body's own frame
+uniform vec3 uRadii;
+uniform sampler2D uTex, uNight, uClouds, uRing, uShape;
+uniform float uHasTex, uEarth, uSun, uShaped, uShapeMin;
+uniform vec3 uColour, uTint;
+uniform float uSat, uSoft;
+uniform vec4 uAtmo;      // colour, strength
+uniform vec3 uRingSpan;  // inner, outer radius (body radii), 1 if there are rings
+const float PI = 3.14159265;
+vec2 mapAt(vec3 q) { return vec2(fract(atan(q.z, -q.x) / (2.0 * PI) + 1.0), acos(clamp(q.y, -1.0, 1.0)) / PI); }
+vec3 lin(vec3 c) { return pow(c, vec3(2.2)); }
+float surfaceR(vec3 q) { return uShapeMin + texture2D(uShape, mapAt(q)).r * (1.0 - uShapeMin); }
+float outside(vec3 p) { float r = max(length(p), 1e-4); return r - surfaceR(p / r); }
+// Every map is read unconditionally (never inside an "if" or a loop that can
+// stop early): graphics drivers on Windows choke on anything else.
+vec4 ringAt(float r) {
+  float u = (r - uRingSpan.x) / max(uRingSpan.y - uRingSpan.x, 1e-4);
+  vec4 px = texture2D(uRing, vec2(clamp(u, 0.0, 1.0), 0.5));
+  return vec4(lin(px.rgb), px.a * step(0.0, u) * step(u, 1.0) * uRingSpan.z);
+}
+vec3 shade(vec2 s) {
+  vec3 O = s.x * uHalf.x * uRight + s.y * uHalf.y * uUp + 10.0 * uD;
+  vec3 d = -uD;
+#ifdef SHAPED
+  // A measured shape: walk along the ray through the sphere that contains it.
+  float b = dot(O, d);
+  float disc = b * b - (dot(O, O) - 1.0);
+  float root = sqrt(max(disc, 0.0));
+  float t0 = -b - root;
+  float stride = 2.0 * root / 32.0;
+  float found = -1.0;
+  for (int i = 0; i < 32; i++) {
+    float t = t0 + stride * float(i);
+    float f = outside(O + (t + stride) * d);
+    if (found < 0.0 && f < 0.0) found = t;
+  }
+  bool hit = disc > 0.0 && found >= 0.0;
+  float lo = found, hi = found + stride;
+  for (int i = 0; i < 6; i++) {
+    float m = 0.5 * (lo + hi);
+    float f = outside(O + m * d);
+    if (f < 0.0) hi = m; else lo = m;
+  }
+  float tHit = hi;
+  vec3 P = O + tHit * d;
+  vec3 Q = normalize(P);
+  float f0 = outside(P);
+  vec3 N = normalize(vec3(outside(P + vec3(0.012, 0.0, 0.0)) - f0, outside(P + vec3(0.0, 0.012, 0.0)) - f0, outside(P + vec3(0.0, 0.0, 0.012)) - f0) + 1e-6);
+#else
+  vec3 o = O / uRadii, dd = d / uRadii;
+  float a = dot(dd, dd), b = dot(o, dd), c = dot(o, o) - 1.0;
+  float disc = b * b - a * c;
+  bool hit = disc > 0.0;
+  float tHit = (-b - sqrt(max(disc, 0.0))) / a;
+  vec3 P = O + tHit * d;
+  vec3 Q = normalize(P / uRadii);
+  vec3 N = normalize(P / (uRadii * uRadii));
+#endif
+  float ndl = dot(N, uL), ndv = dot(N, uD);
+  vec2 uv = mapAt(Q);
+  vec3 texel = lin(texture2D(uTex, uv).rgb);
+  vec3 night = lin(texture2D(uNight, uv).rgb);
+  float cloud = texture2D(uClouds, uv).r;
+  // The rings: their shadow on the globe, and the rings themselves along the view ray.
+  float k = -P.y / (abs(uL.y) > 1e-6 ? uL.y : 1e-6);
+  float ringShade = ringAt(length((P + k * uL).xz)).a * step(0.0, k);
+  float tr = -O.y / (abs(d.y) > 1e-6 ? d.y : 1e-6);
+  vec3 R = O + tr * d;
+  vec4 ring = ringAt(length(R.xz));
+
+  float mu = clamp(ndv, 0.0, 1.0);
+  if (uSun > 0.5) {
+    float r = length(s * uHalf);
+    return hit ? texel * (1.0 - 0.6 * (1.0 - mu)) * 1.4 : uColour * 0.55 * exp(-(r - 1.0) * 5.5);
+  }
+  vec3 col = vec3(0.0);
+  if (hit) {
+    vec3 albedo = uHasTex > 0.5 ? texel * uTint : uColour;
+    float grey = dot(albedo, vec3(0.2126, 0.7152, 0.0722));
+    albedo = max(vec3(grey) + (albedo - grey) * uSat, 0.0);
+    float diff = clamp((ndl + uSoft) / (1.0 + uSoft), 0.0, 1.0);
+    col = albedo * diff * (1.0 - 0.85 * ringShade);
+    if (uEarth > 0.5) {
+      float cmask = cloud * 0.95;
+      float dark = 1.0 - smoothstep(-0.12, 0.08, ndl);
+      col += night * dark * 1.3 * (1.0 - cmask);
+      float day = smoothstep(0.0, 0.3, ndl);
+      vec3 warm = vec3(1.0, 0.62 + 0.38 * day, 0.42 + 0.58 * day);
+      col = col * (1.0 - cmask) + warm * clamp((ndl + 0.1) / 1.1, 0.0, 1.0) * cmask;
+    }
+    float fres = pow(1.0 - mu, 3.0);
+    float lit = smoothstep(-0.15, 0.35, ndl);
+    float w = fres * uAtmo.a * 0.6;
+    col = col * (1.0 - w) + uAtmo.rgb * lit * w;
+    col += uAtmo.rgb * fres * lit * uAtmo.a * 0.3;
+  }
+  // The planet's shadow on the rings.
+  vec3 ro = R / uRadii, ld = uL / uRadii;
+  float b2 = dot(ro, ld);
+  bool inShadow = b2 < 0.0 && b2 * b2 - dot(ld, ld) * (dot(ro, ro) - 1.0) > 0.0;
+  float side = uD.y * uL.y >= 0.0 ? 1.0 : 0.4;
+  float ra = hit && tr > tHit ? 0.0 : ring.a;
+  return ring.rgb * side * (inShadow ? 0.0 : 1.0) * ra + col * (1.0 - ra);
+}
+void main() {
+  // (The picture is drawn at twice the size it is shown, which smooths the edges.)
+  vec3 col = shade(gl_FragCoord.xy / uRes * 2.0 - 1.0);
+  gl_FragColor = vec4(pow(clamp(col, 0.0, 1.0), vec3(1.0 / 2.2)), 1.0);
+}`;
+
+const globeView = { gl: null, failed: false, raf: 0, ticket: 0, programs: {}, textures: new Map(), blank: null };
+const GLOBE_UNIFORMS = ['uRes', 'uHalf', 'uD', 'uUp', 'uRight', 'uL', 'uRadii', 'uTex', 'uNight', 'uClouds', 'uRing', 'uShape',
+  'uHasTex', 'uEarth', 'uSun', 'uShaped', 'uShapeMin', 'uColour', 'uTint', 'uSat', 'uSoft', 'uAtmo', 'uRingSpan'];
+
+function globeGl(canvas) {
+  if (globeView.gl || globeView.failed) return globeView.gl;
+  const gl = canvas.getContext('webgl', { antialias: false, alpha: false });
+  if (!gl) {
+    globeView.failed = true;
+    return null;
+  }
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  globeView.blank = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, globeView.blank);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255, 255, 255, 255]));
+  globeView.gl = gl;
+  return gl;
+}
+
+/**
+ * The drawing program: one for globes, one for moons with a measured shape
+ * (kept apart so that neither is slow to prepare). Returns its uniforms, or
+ * null if the browser cannot make it.
+ */
+function globeProgram(gl, shaped) {
+  const key = shaped ? 'shaped' : 'globe';
+  if (key in globeView.programs) return globeView.programs[key];
+  const compile = (type, src) => {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    return gl.getShaderParameter(sh, gl.COMPILE_STATUS) ? sh : null;
+  };
+  const vs = compile(gl.VERTEX_SHADER, 'attribute vec2 a; void main() { gl_Position = vec4(a, 0.0, 1.0); }');
+  const fs = compile(gl.FRAGMENT_SHADER, (shaped ? '#define SHAPED' : '') + GLOBE_FRAG);
+  const prog = vs && fs && gl.createProgram();
+  if (prog) {
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.bindAttribLocation(prog, 0, 'a');
+    gl.linkProgram(prog);
+  }
+  if (!prog || !gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    console.warn('turning globe: cannot be drawn here', prog ? gl.getProgramInfoLog(prog) : '');
+    return (globeView.programs[key] = null);
+  }
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  const u = { program: prog };
+  for (const name of GLOBE_UNIFORMS) u[name] = gl.getUniformLocation(prog, name);
+  return (globeView.programs[key] = u);
+}
+
+/** A surface map as a texture that wraps round the globe; kept once loaded. */
+function globeTexture(gl, url) {
+  if (!url) return Promise.resolve(globeView.blank);
+  if (!globeView.textures.has(url)) {
+    globeView.textures.set(url, new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => {
+        const tex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        resolve(tex);
+      };
+      img.onerror = () => { globeView.textures.delete(url); reject(new Error(url)); };
+      img.src = url;
+    }));
+  }
+  return globeView.textures.get(url);
+}
+
+function stopGlobe() {
+  globeView.ticket++;
+  cancelAnimationFrame(globeView.raf);
+  globeView.raf = 0;
+}
+
+/** How long one turn takes on the page, in words. */
+function turnTime(hours) {
+  const s = (Math.abs(hours) * 3600) / TIME_RATE;
+  const n = (v) => new Intl.NumberFormat('en-GB', { maximumSignificantDigits: 2 }).format(v);
+  if (s < 90) return `${n(s)} seconds`;
+  if (s < 5400) return `${n(s / 60)} minutes`;
+  if (s < 129600) return `${n(s / 3600)} hours`;
+  return `${n(s / 86400)} days`;
+}
+
+/**
+ * Draw entry e's world turning in the card. The still picture stays until the
+ * maps have arrived, and for good if the browser cannot draw the live one.
+ */
+async function showGlobe(e, box, still) {
+  stopGlobe();
+  const g = e.globe;
+  const canvas = box.querySelector('canvas');
+  const gl = globeGl(canvas);
+  if (!gl) return;
+  const ticket = globeView.ticket;
+  let maps;
+  try {
+    maps = await Promise.all([g.tex, g.night, g.clouds, g.ring?.tex, g.shape?.tex].map((url) => globeTexture(gl, url)));
+  } catch (err) {
+    console.warn('turning globe: a map did not load', err);
+    return;
+  }
+  if (ticket !== globeView.ticket) return; // another card was opened meanwhile
+
+  const u = globeProgram(gl, !!g.shape);
+  if (!u) return;
+  gl.useProgram(u.program);
+  maps.forEach((tex, i) => {
+    gl.activeTexture(gl.TEXTURE0 + i);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+  });
+  ['uTex', 'uNight', 'uClouds', 'uRing', 'uShape'].forEach((name, i) => gl.uniform1i(u[name], i));
+  const radii = g.shape ? [1, 1, 1] : g.radii;
+  gl.uniform3fv(u.uRadii, radii);
+  gl.uniform1f(u.uHasTex, g.tex ? 1 : 0);
+  gl.uniform1f(u.uEarth, g.night ? 1 : 0);
+  gl.uniform1f(u.uSun, g.sun ? 1 : 0);
+  gl.uniform1f(u.uShaped, g.shape ? 1 : 0);
+  gl.uniform1f(u.uShapeMin, g.shape?.min ?? 1);
+  gl.uniform3fv(u.uColour, g.colour);
+  gl.uniform3fv(u.uTint, g.tint);
+  gl.uniform1f(u.uSat, g.saturation);
+  gl.uniform1f(u.uSoft, g.soft);
+  gl.uniform4fv(u.uAtmo, g.atmo ?? [0, 0, 0, 0]);
+  gl.uniform3f(u.uRingSpan, g.ring?.inner ?? 0, g.ring?.outer ?? 0, g.ring ? 1 : 0);
+
+  // The view, as in the still picture: from a little above the equator, lit
+  // from the upper left.
+  const t = (g.tiltDeg * Math.PI) / 180;
+  const D0 = [Math.cos(t), Math.sin(t), 0];
+  const up0 = [-Math.sin(t), Math.cos(t), 0];
+  const right0 = [0, 0, -1];
+  const mix = (a, b, c) => [0, 1, 2].map((i) => -0.62 * a[i] + 0.34 * b[i] + 0.71 * c[i]);
+  const len = (v) => Math.hypot(...v);
+  let L0 = mix(right0, up0, D0);
+  L0 = L0.map((v) => v / len(L0));
+  const scaled = (v) => len(v.map((x, i) => x * radii[i]));
+  let halfW;
+  let halfH;
+  if (g.ring) {
+    halfW = g.ring.outer * 1.04;
+    halfH = halfW * 0.75;
+  } else {
+    halfH = Math.max(scaled(up0), scaled(right0) * 0.75) / g.fill;
+    halfW = halfH / 0.75;
+  }
+  gl.uniform2f(u.uHalf, halfW, halfH);
+
+  const tag = box.querySelector('.tag');
+  tag.textContent = g.turnHours ? `Turning at 5 minutes per second · one turn every ${turnTime(g.turnHours)}` : '';
+
+  const begun = performance.now();
+  const frozen = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  // Turn the viewer round the body instead of the body itself: everything is
+  // worked out in the body's own frame. Seen from the north, a body turns
+  // anticlockwise, so the viewer goes round clockwise.
+  const turned = (v, a) => [v[0] * Math.cos(a) + v[2] * Math.sin(a), v[1], -v[0] * Math.sin(a) + v[2] * Math.cos(a)];
+  let last = 0;
+  const draw = (now) => {
+    globeView.raf = frozen ? 0 : requestAnimationFrame(draw);
+    if (last && now - last < 30) return;
+    last = now;
+    const simHours = ((now - begun) / 1000) * (TIME_RATE / 3600);
+    const angle = (g.lonDeg * Math.PI) / 180 - (g.turnHours ? (2 * Math.PI * simHours) / g.turnHours : 0);
+    gl.uniform3fv(u.uD, turned(D0, angle));
+    gl.uniform3fv(u.uUp, turned(up0, angle));
+    gl.uniform3fv(u.uRight, turned(right0, angle));
+    gl.uniform3fv(u.uL, turned(L0, angle));
+    const dpr = Math.min(Math.max(window.devicePixelRatio || 1, 2), 2);
+    const w = Math.max(2, Math.round(canvas.clientWidth * dpr));
+    const h = Math.max(2, Math.round(canvas.clientHeight * dpr));
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    gl.viewport(0, 0, w, h);
+    gl.uniform2f(u.uRes, w, h);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  };
+  still.hidden = true;
+  box.hidden = false;
+  globeView.raf = requestAnimationFrame(draw);
 }
 
 // ---- star picture: a drawn, living star with the Sun beside it at the same scale ----
@@ -702,6 +1018,7 @@ try {
   $('#detail .close').addEventListener('click', closeDetail);
   $('#detail').addEventListener('click', (ev) => { if (ev.target === ev.currentTarget) closeDetail(); }); // click on the backdrop
   $('#detail').addEventListener('close', stopStarPicture);
+  $('#detail').addEventListener('close', stopGlobe);
   $('#detail').addEventListener('close', () => history.replaceState(null, '', location.pathname + location.search));
   watchSections();
 
