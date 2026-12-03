@@ -48,6 +48,9 @@
   section h2 small { color: var(--dim); font-weight: 400; font-size: 14px; margin-left: 6px; }
   .intro { color: var(--dim); margin: 0 0 14px; max-width: 900px; }
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 14px; }
+  tr[data-star] { cursor: pointer; }
+  tr[data-star]:hover td { background: rgba(120, 150, 210, 0.12); }
+  [hidden] { display: none !important; } /* the search hides cards with the hidden attribute */
   .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; display: flex;
           flex-direction: column; cursor: pointer; transition: border-color 0.15s, transform 0.15s; text-align: left;
           font: inherit; color: inherit; padding: 0; }
@@ -117,35 +120,38 @@
   }
 </style>
 <meta name="robots" content="noindex" />
-<!-- Anonymous visit counter (GoatCounter): no cookies, nothing stored in the
-     browser, no personal data. It counts visits, a few named events and how long
-     a visit lasts. It stays switched off until a site code is written below, and
-     never runs on a developer's own machine. -->
+<!-- Anonymous visit log. When an address is written in ENDPOINT below, the page
+     sends a few short notes to a private spreadsheet of the site owner's: that a
+     visit began, what was opened, and how long the visit lasted. No cookies,
+     nothing stored in the browser, no name or account: only the device type,
+     language and screen size the browser reports. Empty ENDPOINT = nothing is
+     sent. It never runs on a developer's own machine. -->
 <script>
 (function () {
-  var CODE = ''; // GoatCounter site code, e.g. "my-site" for my-site.goatcounter.com; empty = no counting
+  var ENDPOINT = ''; // address of the spreadsheet's web app (https://script.google.com/macros/s/.../exec)
+  var SITE = 'catalogue';
   window.countEvent = function () {};
-  if (!CODE || /^(localhost|127\.|\[::1\])/.test(location.hostname) || location.protocol === 'file:') return;
-  var waiting = [];
-  window.countEvent = function (name) {
-    if (window.goatcounter && window.goatcounter.count) window.goatcounter.count({ path: name, title: name, event: true });
-    else waiting.push(name);
-  };
-  var s = document.createElement('script');
-  s.async = true;
-  s.src = 'https://gc.zgo.at/count.js';
-  s.setAttribute('data-goatcounter', 'https://' + CODE + '.goatcounter.com/count');
-  s.onload = function () { waiting.splice(0).forEach(window.countEvent); };
-  document.head.appendChild(s);
-  // Time actually spent looking at the page (the clock stops while the tab is hidden).
-  var seen = 0;
-  var marks = [[30, 'stayed 30 seconds'], [60, 'stayed 1 minute'], [180, 'stayed 3 minutes'], [300, 'stayed 5 minutes'],
-    [600, 'stayed 10 minutes'], [1200, 'stayed 20 minutes'], [2400, 'stayed 40 minutes']];
+  if (!ENDPOINT || /^(localhost|127[.]|[[]::1[]])/.test(location.hostname) || location.protocol === 'file:') return;
+  var visit = Math.random().toString(36).slice(2, 8); // tells one visit's lines apart; not kept anywhere
+  var seen = 0; // seconds the page has actually been on screen
+  function send(event, detail) {
+    var note = {
+      site: SITE, visit: visit, event: event, detail: detail || '', seconds: seen,
+      device: /Mobi|Android|iPhone|iPad/.test(navigator.userAgent) ? 'phone or tablet' : 'computer',
+      lang: navigator.language || '', screen: screen.width + 'x' + screen.height,
+      from: document.referrer ? document.referrer.split('/')[2] : ''
+    };
+    try { navigator.sendBeacon(ENDPOINT, JSON.stringify(note)); } catch (err) { /* never get in the page's way */ }
+  }
+  window.countEvent = send;
+  send('visit began');
+  var marks = [30, 60, 180, 300, 600, 1200, 2400];
   setInterval(function () {
-    if (document.hidden) return;
+    if (document.hidden) return; // the clock stops while the tab is in the background
     seen += 5;
-    while (marks.length && seen >= marks[0][0]) window.countEvent(marks.shift()[1]);
+    if (marks.length && seen >= marks[0]) { marks.shift(); send('still here'); }
   }, 5000);
+  window.addEventListener('pagehide', function () { send('left'); });
 })();
 </script>
 </head>
@@ -217,6 +223,7 @@
 <footer id="footer" hidden>
   Facts for the Sun, planets and moons: NASA and JPL. Planet, Sun and ring textures: Solar System Scope (CC BY 4.0); moon maps: NASA, JPL, USGS and the mission teams named on each card.
   Stars: HYG database (CC BY-SA 4.0). Every photograph is credited on its card and in its detail view, with its licence and a link to the source.
+  Photographs are shown reduced in size with the sky background subtracted; galaxy pictures are faded out where the galaxy's own light ends, and the picture of M32 is cut from a wider frame.
 </footer>
 
 <dialog id="detail" aria-label="Details">
@@ -245,7 +252,7 @@ function creditHtml(c, withLink = true) {
 
 /** Light-years for the star table: "4.24 ly", "1,270 ly". */
 function ly(n) {
-  return n >= 100 ? `${nf.format(Math.round(n))} ly` : `${new Intl.NumberFormat('en-GB', { maximumSignificantDigits: 3 }).format(n)} ly`;
+  return n >= 100 ? `${nf.format(Number(n.toPrecision(3)))} ly` : `${new Intl.NumberFormat('en-GB', { maximumSignificantDigits: 3 }).format(n)} ly`;
 }
 
 // What the picture is: a render from a surface map, a photograph, or (Milky Way) an artwork.
@@ -277,7 +284,7 @@ function card(e) {
 }
 
 function open(e) {
-  window.countEvent(`opened: ${e.name}`);
+  window.countEvent('opened a card', e.name);
   const dlg = $('#detail');
   const img = $('.big img', dlg);
   img.src = e.image;
@@ -297,6 +304,21 @@ function open(e) {
   $('.info', dlg).scrollTop = 0;
 }
 
+// A star has no photograph: its card shows a glowing disc in the star's own colour.
+function starPicture(colour) {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 480"><defs><radialGradient id="g"><stop offset="0" stop-color="#fff"/><stop offset="0.16" stop-color="#fff"/><stop offset="0.24" stop-color="${colour}"/><stop offset="0.5" stop-color="${colour}" stop-opacity="0.25"/><stop offset="1" stop-color="${colour}" stop-opacity="0"/></radialGradient></defs><rect width="640" height="480" fill="#000"/><circle cx="320" cy="240" r="230" fill="url(#g)"/></svg>`;
+  return `data:image/svg+xml,${encodeURIComponent(svg)}`;
+}
+
+function openStar(s) {
+  open({
+    section: 'stars', id: `star-${s.i}`, name: s.name, type: s.kind ? `Star · ${s.kind}` : 'Star',
+    summary: `${s.name}${s.con ? `, in ${s.con},` : ''} lies ${ly(s.ly).replace(' ly', ' light-years')} from the Sun.`,
+    image: starPicture(s.colour), imageKind: 'artwork', credit: null, facts: s.facts ?? [],
+    note: 'Position and brightness are from the HYG star catalogue (CC BY-SA 4.0). Temperature and radius are estimated from the star’s colour and brightness. The picture is only the star’s colour, not a photograph.',
+  });
+}
+
 function closeDetail() {
   $('#detail').close();
 }
@@ -313,7 +335,7 @@ function renderStarTable() {
   const list = stars
     .filter((s) => !q || s.haystack.includes(q))
     .sort((a, b) => (key === 'ly' || key === 'mag' ? (a[key] ?? 99) - (b[key] ?? 99) : String(a[key]).localeCompare(String(b[key]))));
-  $('#starTable tbody').innerHTML = list.map((s) => `<tr>${starRow(s)}<td class="num">${ly(s.ly)}</td>
+  $('#starTable tbody').innerHTML = list.map((s) => `<tr data-star="${s.i}">${starRow(s)}<td class="num">${ly(s.ly)}</td>
     <td class="num">${s.mag == null ? '' : s.mag.toFixed(2)}</td>
     <td title="${esc(s.kind)}">${esc(s.spect)}${s.kind ? ` <span class="kindCell">· ${esc(s.kind)}</span>` : ''}</td>
     <td>${esc(s.con)}</td></tr>`).join('');
@@ -324,9 +346,9 @@ function renderStarTable() {
 }
 
 function renderStars(data) {
-  stars = data.list.map((s) => ({ ...s, haystack: fold(`${s.name} ${s.con} ${s.spect}`) }));
-  $('#starIntro').textContent = `${nf.format(data.total)} real stars from the HYG catalogue, each at its measured position in 3D: fly among them and the constellations come apart. ${nf.format(data.named)} of them have proper names, listed below.`;
-  const mini = (list, value) => list.map((s) => `<tr>${starRow(s)}<td class="num" style="color:var(--dim)">${value(s)}</td><td style="color:var(--faint)">${esc(s.con)}</td></tr>`).join('');
+  stars = data.list.map((s, i) => ({ ...s, i, haystack: fold(`${s.name} ${s.con} ${s.spect}`) }));
+  $('#starIntro').textContent = `${nf.format(data.total)} real stars from the HYG catalogue, each at its measured position in three dimensions. ${nf.format(data.named)} of them have proper names, listed below.`;
+  const mini = (list, value) => list.map((s) => `<tr data-star="${s.i}">${starRow(s)}<td class="num" style="color:var(--dim)">${value(s)}</td><td style="color:var(--faint)">${esc(s.con)}</td></tr>`).join('');
   $('#nearest').innerHTML = mini([...stars].sort((a, b) => a.ly - b.ly).slice(0, 8), (s) => ly(s.ly));
   $('#brightest').innerHTML = mini([...stars].filter((s) => s.mag != null).sort((a, b) => a.mag - b.mag).slice(0, 8), (s) => `mag ${s.mag.toFixed(2)}`);
   $('#starSource').innerHTML = `Star data: ${creditHtml(data.source)}. Distance in light-years from the Sun; magnitude as seen from Earth (smaller is brighter).`;
@@ -353,7 +375,7 @@ function applySearch() {
   }
   const starHits = renderStarTable();
   const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
-  $('#found').textContent = q ? `Matches: ${plural(shown, 'destination')}, ${plural(starHits, 'named star')}` : '';
+  $('#found').textContent = q ? `Matches: ${plural(shown, 'object')}, ${plural(starHits, 'named star')}` : '';
 }
 
 // Highlight the tab of the section in view.
@@ -385,12 +407,16 @@ try {
   $('#main').hidden = false;
   $('#footer').hidden = false;
   $('#search').addEventListener('input', applySearch);
+  $('#stars').addEventListener('click', (ev) => {
+    const row = ev.target.closest('tr[data-star]');
+    if (row) openStar(stars[Number(row.dataset.star)]);
+  });
   $('#detail .close').addEventListener('click', closeDetail);
   $('#detail').addEventListener('click', (ev) => { if (ev.target === ev.currentTarget) closeDetail(); }); // click on the backdrop
   $('#detail').addEventListener('close', () => history.replaceState(null, '', location.pathname + location.search));
   watchSections();
 
-  // A link straight to one entry: catalog.html#galaxies/andromeda
+  // A link straight to one entry: index.html#galaxies/andromeda
   const openFromHash = () => {
     const want = decodeURIComponent(location.hash.slice(1));
     const hit = entries.find((e) => `${e.section}/${e.id}` === want);
